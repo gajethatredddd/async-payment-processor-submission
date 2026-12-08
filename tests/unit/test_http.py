@@ -1,12 +1,18 @@
 """Проверяет HTTP-контракты без подключения к PostgreSQL."""
 
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 
+from app.api.dependencies import payment_service
 from app.api.request_guard import MAX_REQUEST_BYTES
 from app.core.config import Settings
 from app.main import create_app
+from app.schemas.payment import PaymentAccepted
+from app.services.payment import PaymentService
 
 
 async def test_oversize_stream_is_rejected(settings: Settings) -> None:
@@ -54,7 +60,7 @@ async def test_openapi_matches_error_responses(settings: Settings) -> None:
     assert response.status_code == 200
     post = response.json()["paths"]["/api/v1/payments"]["post"]
     assert post["security"] == [{"APIKeyHeader": []}]
-    for code in ("401", "409", "413", "500"):
+    for code in ("401", "409", "413", "429", "500"):
         schema = post["responses"][code]["content"]["application/json"]["schema"]
         assert schema == {"$ref": "#/components/schemas/ErrorResponse"}
     schema = post["responses"]["422"]["content"]["application/json"]["schema"]
@@ -75,3 +81,37 @@ async def test_requires_key_before_body_parsing(settings: Settings) -> None:
         )
     assert response.status_code == 401
     assert response.headers["WWW-Authenticate"] == "APIKey"
+
+
+async def test_payment_creation_rate_limit(settings: Settings) -> None:
+    """Проверяет лимит POST до вызова сервиса и отдельный счётчик для другого IP.
+
+    Args:
+        settings: Настройки с тестовым ключом доступа.
+    """
+    app = create_app(settings)
+    service = AsyncMock(spec=PaymentService)
+    service.create.return_value = PaymentAccepted(payment_id=uuid4(), created_at=datetime.now(UTC))
+    app.dependency_overrides[payment_service] = lambda: service
+    body = {
+        "amount": "1500.00",
+        "currency": "RUB",
+        "description": "Проверка лимита",
+        "webhook_url": "https://example.com/notify",
+    }
+    headers = {"X-API-Key": "test-key", "Idempotency-Key": "rate-limit"}
+    path = "/api/v1/payments"
+    transport = httpx.ASGITransport(app=app, client=("192.0.2.10", 50000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for _ in range(30):
+            response = await client.post(path, json=body, headers=headers)
+            assert response.status_code == 202
+        response = await client.post(path, json=body, headers=headers)
+        assert response.status_code == 429
+        assert response.json() == {"detail": "Слишком много запросов"}
+        assert service.create.await_count == 30
+
+    transport = httpx.ASGITransport(app=app, client=("192.0.2.11", 50000))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(path, json=body, headers=headers)
+        assert response.status_code == 202

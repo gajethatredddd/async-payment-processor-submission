@@ -5,6 +5,7 @@ import logging
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from slowapi.errors import RateLimitExceeded
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -58,6 +59,19 @@ def install_exception_handlers(app: FastAPI) -> None:
         ]
         body = InvalidRequestResponse(detail="Некорректные данные запроса", fields=fields)
         return JSONResponse(body.model_dump(mode="json"), status_code=422)
+
+    @app.exception_handler(RateLimitExceeded)
+    async def rate_limit_error(_: Request, error: RateLimitExceeded) -> JSONResponse:
+        """Возвращает 429 с сообщением о превышении лимита.
+
+        Args:
+            _: Запрос, превысивший ограничение.
+            error: Исключение SlowAPI.
+
+        Returns:
+            Ответ о превышении допустимой частоты запросов.
+        """
+        return JSONResponse({"detail": "Слишком много запросов"}, status_code=error.status_code)
 
     @app.middleware("http")
     async def unexpected_error(request: Request, call_next: RequestResponseEndpoint) -> Response:

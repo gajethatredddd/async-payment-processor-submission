@@ -3,12 +3,16 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Request
+from slowapi import Limiter
+from slowapi.util import get_remote_address
 
 from app.api.dependencies import payment_service
 from app.schemas.errors import ErrorResponse, InvalidRequestResponse
 from app.schemas.payment import PaymentAccepted, PaymentCreate, PaymentDetails
 from app.services.payment import PaymentService
+
+limiter = Limiter(key_func=get_remote_address, storage_uri="memory://")
 
 router = APIRouter(
     prefix="/payments",
@@ -39,22 +43,25 @@ IdempotencyKey = Annotated[
     responses={
         409: {"model": ErrorResponse, "description": "Конфликт ключа запроса"},
         413: {"model": ErrorResponse, "description": "Превышен размер запроса"},
+        429: {"model": ErrorResponse, "description": "Превышен лимит запросов"},
     },
 )
+@limiter.limit("30/minute")
 async def create_payment(
-    request: PaymentCreate, key: IdempotencyKey, service: Service
+    request: Request, payment: PaymentCreate, key: IdempotencyKey, service: Service
 ) -> PaymentAccepted:
     """Принимает платёж на асинхронную обработку.
 
     Args:
-        request: Данные платежа.
+        request: HTTP-запрос для определения IP клиента.
+        payment: Данные платежа.
         key: Ключ идемпотентности.
         service: Сервис текущего запроса.
 
     Returns:
         Первоначальная квитанция о приёме запроса.
     """
-    return await service.create(request, key)
+    return await service.create(payment, key)
 
 
 @router.get(
